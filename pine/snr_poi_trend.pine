@@ -2,20 +2,36 @@
 // SNR + POI searah trend. Semua keputusan memakai candle yang sudah close, jadi tidak repaint.
 strategy("SNR POI Trend", overlay = true, pyramiding = 20, close_entries_rule = "ANY", calc_on_every_tick = false, process_orders_on_close = false, initial_capital = 10000, margin_long = 0, margin_short = 0, max_lines_count = 200)
 
+string KAND = "Kandidat XAUUSD H1 (setting tetap)"
+string inPreset = input.string("Rule Master (setting di bawah)", "Preset", options = ["Rule Master (setting di bawah)", "Kandidat XAUUSD H1 (setting tetap)"], tooltip = "Kandidat: 80 pantulan, POI 1, TP 1:5, satu trade. Jarak 40 dan toleransi 1.5 menyesuaikan harga (acuan 4400). Belum terbukti, uji dulu.")
+bool kand = inPreset == KAND
+
 gS = "SNR (satuan harga simbol)"
 int   inMonths = input.int(6, "Rentang (bulan)", minval = 1, maxval = 12, group = gS)
 int   inMin    = input.int(10, "Minimal pantulan", minval = 1, group = gS)
 float inStep   = input.float(1.0, "Langkah level", minval = 0.00001, step = 0.1, group = gS)
 float inTol    = input.float(0.3, "Toleransi sentuh", minval = 0, step = 0.05, group = gS)
 float inGap    = input.float(20.0, "Jarak minimal antar SNR", minval = 0.00001, step = 1, group = gS)
+float inRef    = input.float(0.0, "Harga acuan (0 = mati)", minval = 0, group = gS, tooltip = "Kalau diisi, toleransi dan jarak ikut naik turun sebanding harga.")
 gO = "Order"
 int   inNth    = input.int(2, "POI ke-", minval = 1, group = gO)
 float inRR     = input.float(3.0, "TP 1 :", minval = 0.1, step = 0.5, group = gO)
 float inRisk   = input.float(1.0, "Risiko per trade (% modal)", minval = 0.01, step = 0.1, group = gO)
+bool  inOne    = input.bool(false, "Satu trade saja", group = gO)
 int   inStart  = input.time(timestamp("01 Jan 2020 00:00 +0000"), "Mulai trading", group = gO)
 bool  inShow   = input.bool(true, "Tampilkan garis SNR", group = gO)
 
-int   SPAN = inMonths * 2628000 * 1000
+// Setting yang benar-benar dipakai
+int   uMonths = kand ? 6 : inMonths
+int   uMin    = kand ? 80 : inMin
+float uStep   = kand ? 1.0 : inStep
+float uTol    = kand ? 1.5 : inTol
+float uGap    = kand ? 40.0 : inGap
+float uRef    = kand ? 4400.0 : inRef
+int   uNth    = kand ? 1 : inNth
+float uRR     = kand ? 5.0 : inRR
+bool  uOne    = kand or inOne
+int   SPAN = uMonths * 2628000 * 1000
 float EPS  = 0.000000001
 
 var array<float> aO = array.new<float>()
@@ -30,6 +46,7 @@ var bool full = false                         // rentang sudah penuh
 var bool waitBuy = false
 var bool waitSell = false
 var int nOrd = 0
+var int lastClosed = 0
 var string pId = ""
 var float pE = na
 var float pS = na
@@ -38,13 +55,14 @@ var map<string, float> mSL = map.new<string, float>()   // SL per trade
 
 // Tambah (+1) atau buang (-1) satu candle dari hitungan pantulan
 bump(float o, float h, float l, float c, int s) =>
-    int p1 = math.ceil((l - inTol) / inStep - EPS)
-    int p2 = math.floor((h + inTol) / inStep + EPS)
+    float tol = uRef > 0 ? uTol * c / uRef : uTol
+    int p1 = math.ceil((l - tol) / uStep - EPS)
+    int p2 = math.floor((h + tol) / uStep + EPS)
     float b1 = math.min(o, c)
     float b2 = math.max(o, c)
     if p1 <= p2
         for p = p1 to p2
-            float x = p * inStep
+            float x = p * uStep
             if not (b1 < x and x < b2)
                 int prev = map.get(cnt, p)
                 int v = (na(prev) ? 0 : prev) + s
@@ -54,7 +72,7 @@ bump(float o, float h, float l, float c, int s) =>
                     map.put(cnt, p, v)
     0
 
-// Cari POI ke-inNth yang valid, mundur dari candle konfirmasi. d = 1 buy, -1 sell
+// Cari POI ke-uNth yang valid, mundur dari candle konfirmasi. d = 1 buy, -1 sell
 findPoi(int d, float cLow, float cHigh) =>
     float e = na
     float s = na
@@ -86,7 +104,7 @@ findPoi(int d, float cLow, float cHigh) =>
                         if valid and farther
                             found += 1
                             edge := d == 1 ? lo : hi
-                            if found == inNth
+                            if found == uNth
                                 e := (lo + hi) / 2
                                 s := d == 1 ? array.get(aL, a) : array.get(aH, a)
         k -= 1
@@ -123,6 +141,12 @@ if barstate.isconfirmed
         full := true
     if pId != "" and wasFilled(pId)
         pId := ""
+    // Mode satu trade: selama ada trade di candle ini, setup baru diabaikan
+    bool busy = uOne and (strategy.opentrades > 0 or strategy.closedtrades > lastClosed)
+    lastClosed := strategy.closedtrades
+    if busy
+        waitBuy := false
+        waitSell := false
     // 2. Candle konfirmasi lawan arah: cari POI
     if waitBuy and close < open
         waitBuy := false
@@ -139,9 +163,9 @@ if barstate.isconfirmed
             newE := e
             newS := s
     // 3. Close menembus SNR
-    if array.size(snr) > 0
+    if not busy and array.size(snr) > 0
         for i = 0 to array.size(snr) - 1
-            float x = array.get(snr, i) * inStep
+            float x = array.get(snr, i) * uStep
             if close > open and close[1] <= x and close > x
                 waitBuy := true
             if close < open and close[1] >= x and close < x
@@ -158,11 +182,12 @@ if barstate.isconfirmed
             int span = k1 - k0 + 1
             array<float> ord = array.new<float>()
             for i = 0 to array.size(ks) - 1
-                if array.get(vs, i) >= inMin
+                if array.get(vs, i) >= uMin
                     array.push(ord, array.get(vs, i) * 10000000.0 + (k1 - array.get(ks, i)))
             array.sort(ord, order.descending)
             array<bool> used = array.new<bool>(span, false)
-            int g = math.ceil(inGap / inStep - EPS) - 1
+            float gap = uRef > 0 ? uGap * close / uRef : uGap
+            int g = math.ceil(gap / uStep - EPS) - 1
             if array.size(ord) > 0
                 for i = 0 to array.size(ord) - 1
                     float v = array.get(ord, i)
@@ -191,7 +216,7 @@ if newDir != 0 and full and time >= inStart and sameDir
     pId := (newDir == 1 ? "B" : "S") + str.tostring(nOrd)
     pE := math.round_to_mintick(newE)
     pS := math.round_to_mintick(newS)
-    pT := math.round_to_mintick(newE + inRR * (newE - newS))
+    pT := math.round_to_mintick(newE + uRR * (newE - newS))
     map.put(mSL, pId, pS)
     float qty = strategy.equity * inRisk / 100 / (math.abs(pE - pS) * syminfo.pointvalue)
     strategy.entry(pId, newDir == 1 ? strategy.long : strategy.short, qty = qty, limit = pE)
@@ -206,5 +231,5 @@ if inShow and (barstate.islastconfirmedhistory or (barstate.isrealtime and barst
         line.delete(array.pop(lines))
     if array.size(snr) > 0
         for i = 0 to math.min(array.size(snr), 190) - 1
-            float x = array.get(snr, i) * inStep
+            float x = array.get(snr, i) * uStep
             array.push(lines, line.new(bar_index - 1, x, bar_index, x, extend = extend.both, color = color.new(color.blue, 50), style = line.style_dashed))

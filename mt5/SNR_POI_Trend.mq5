@@ -2,22 +2,35 @@
 //| SNR + POI searah trend. Dihitung sekali per candle baru dan hanya |
 //| memakai candle yang sudah close, jadi tidak repaint.              |
 //+------------------------------------------------------------------+
-#property version "1.00"
+#property version "1.10"
 #include <Trade/Trade.mqh>
 
+enum ENUM_PRESET
+  {
+   PRESET_MASTER,    // Rule Master (setting di bawah)
+   PRESET_KANDIDAT   // Kandidat XAUUSD H1 (setting tetap)
+  };
+input ENUM_PRESET InpPreset = PRESET_MASTER; // Preset
 input group "SNR (satuan harga simbol)"
 input int    InpMonths = 6;       // Rentang (bulan, 1-12)
 input int    InpMin    = 10;      // Minimal pantulan
 input double InpStep   = 1.0;     // Langkah level
 input double InpTol    = 0.3;     // Toleransi sentuh
 input double InpGap    = 20.0;    // Jarak minimal antar SNR
+input double InpRef    = 0.0;     // Harga acuan (0 = mati): toleransi dan jarak ikut harga
 input group "Order"
 input int    InpNth    = 2;       // POI ke-
 input double InpRR     = 3.0;     // TP 1 :
+input bool   InpOne    = false;   // Satu trade saja
 input double InpRisk   = 1.0;     // Risiko per trade (% modal)
 input double InpLot    = 0.0;     // Lot tetap (0 = pakai risiko %)
 input long   InpMagic  = 26081;   // Magic number
 input bool   InpShow   = true;    // Tampilkan garis SNR
+
+//--- setting yang benar-benar dipakai (diisi di OnInit)
+int    uMonths, uMin, uNth;
+double uStep, uTol, uGap, uRef, uRR;
+bool   uOne;
 
 #define EPS 0.000000001
 #define PRE "SNRPOI_"
@@ -53,14 +66,15 @@ void Cover(int lo, int hi)
 //--- tambah (+1) atau buang (-1) satu candle dari hitungan pantulan
 void Bump(int i, int s)
   {
-   int p1 = (int)MathCeil((bars[i].low - InpTol) / InpStep - EPS);
-   int p2 = (int)MathFloor((bars[i].high + InpTol) / InpStep + EPS);
+   double tol = uRef > 0 ? uTol * bars[i].close / uRef : uTol;
+   int p1 = (int)MathCeil((bars[i].low - tol) / uStep - EPS);
+   int p2 = (int)MathFloor((bars[i].high + tol) / uStep + EPS);
    if(p1 > p2) return;
    double b1 = MathMin(bars[i].open, bars[i].close), b2 = MathMax(bars[i].open, bars[i].close);
    Cover(p1, p2);
    for(int p = p1; p <= p2; p++)
      {
-      double x = p * InpStep;
+      double x = p * uStep;
       if(!(b1 < x && x < b2)) cnt[p - base] += s;
      }
   }
@@ -76,13 +90,14 @@ void SelectSnr()
    for(int i = 0; i < n; i++)
      {
       used[i] = false;
-      if(cnt[i] >= InpMin) ord[m++] = (long)cnt[i] * 100000000 + (n - 1 - i);
+      if(cnt[i] >= uMin) ord[m++] = (long)cnt[i] * 100000000 + (n - 1 - i);
      }
    ArrayResize(ord, m);
    if(m > 0) ArraySort(ord);
    ArrayResize(snr, m);
    nSnr = 0;
-   int g = (int)MathCeil(InpGap / InpStep - EPS) - 1;
+   double gap = uRef > 0 ? uGap * bars[nBars - 1].close / uRef : uGap;
+   int g = (int)MathCeil(gap / uStep - EPS) - 1;
    for(int j = m - 1; j >= 0; j--)
      {
       int i = n - 1 - (int)(ord[j] % 100000000);
@@ -100,7 +115,7 @@ int Dir(int i)
   }
 double Body(int i) { return MathAbs(bars[i].close - bars[i].open); }
 
-//--- cari POI ke-InpNth yang valid, mundur dari candle konfirmasi j
+//--- cari POI ke-uNth yang valid, mundur dari candle konfirmasi j
 bool FindPoi(int j, int d, double &entry, double &sl)
   {
    int found = 0;
@@ -123,7 +138,7 @@ bool FindPoi(int j, int d, double &entry, double &sl)
          if(found > 0 && (d == 1 ? hi >= edge : lo <= edge)) continue;            // bertumpuk dengan POI sebelumnya
          found++;
          edge = (d == 1 ? lo : hi);
-         if(found < InpNth) continue;
+         if(found < uNth) continue;
          entry = (lo + hi) / 2;
          sl = (d == 1 ? bars[a].low : bars[a].high);
          return true;
@@ -133,13 +148,14 @@ bool FindPoi(int j, int d, double &entry, double &sl)
   }
 
 //--- proses satu candle close. Mengembalikan arah setup baru: 1 buy, -1 sell, 0 tidak ada
-int ProcessBar(const MqlRates &r, double &entry, double &sl)
+int ProcessBar(const MqlRates &r, bool busy, double &entry, double &sl)
   {
    int i = nBars, sig = 0;
    if(ArraySize(bars) <= i) ArrayResize(bars, i + 5000);
    bars[i] = r;
    nBars++;
    while((long)bars[first].time <= (long)r.time - span) { Bump(first, -1); first++; full = true; }
+   if(busy) { waitBuy = false; waitSell = false; }   // mode satu trade: setup baru diabaikan
    int d = Dir(i);
    if(waitBuy && d == -1)
      {
@@ -151,9 +167,9 @@ int ProcessBar(const MqlRates &r, double &entry, double &sl)
       waitSell = false;
       if(FindPoi(i, -1, entry, sl)) sig = -1;
      }
-   for(int s = 0; s < nSnr && i > 0; s++)
+   for(int s = 0; s < nSnr && i > 0 && !busy; s++)
      {
-      double x = snr[s] * InpStep;
+      double x = snr[s] * uStep;
       if(d == 1 && bars[i - 1].close <= x && r.close > x) waitBuy = true;
       if(d == -1 && bars[i - 1].close >= x && r.close < x) waitSell = true;
      }
@@ -197,7 +213,7 @@ void PlaceSetup(int d, double entry, double sl)
       if(tk == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol || OrderGetInteger(ORDER_MAGIC) != InpMagic) continue;
       if(!trade.OrderDelete(tk)) { Print("Limit lama gagal dihapus: ", trade.ResultRetcodeDescription()); return; }
      }
-   double e = Norm(entry), s = Norm(sl), t = Norm(entry + InpRR * (entry - sl)), lot = Lots(MathAbs(e - s));
+   double e = Norm(entry), s = Norm(sl), t = Norm(entry + uRR * (entry - sl)), lot = Lots(MathAbs(e - s));
    if(lot <= 0) { Print("Setup dilewati: risiko lebih kecil dari lot minimum broker."); return; }
    bool ok;
    if(d == 1)
@@ -215,6 +231,21 @@ void PlaceSetup(int d, double entry, double sl)
    if(!ok) Print("Order gagal: ", trade.ResultRetcodeDescription());
   }
 
+//--- mode satu trade: apakah ada trade EA ini sejak waktu from
+bool Busy(datetime from)
+  {
+   if(!uOne) return false;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+      if(PositionGetTicket(i) != 0 && PositionGetString(POSITION_SYMBOL) == _Symbol && PositionGetInteger(POSITION_MAGIC) == InpMagic) return true;
+   if(!HistorySelect(from, TimeCurrent())) return false;
+   for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk != 0 && HistoryDealGetString(tk, DEAL_SYMBOL) == _Symbol && HistoryDealGetInteger(tk, DEAL_MAGIC) == InpMagic) return true;
+     }
+   return false;
+  }
+
 void DrawSnr()
   {
    ObjectsDeleteAll(0, PRE);
@@ -222,7 +253,7 @@ void DrawSnr()
    for(int i = 0; i < nSnr; i++)
      {
       string nm = PRE + IntegerToString(i);
-      ObjectCreate(0, nm, OBJ_HLINE, 0, 0, snr[i] * InpStep);
+      ObjectCreate(0, nm, OBJ_HLINE, 0, 0, snr[i] * uStep);
       ObjectSetInteger(0, nm, OBJPROP_COLOR, clrRoyalBlue);
       ObjectSetInteger(0, nm, OBJPROP_STYLE, STYLE_DOT);
       ObjectSetInteger(0, nm, OBJPROP_BACK, true);
@@ -240,10 +271,11 @@ bool Update(bool canTrade)
    MqlRates r[];
    int n = CopyRates(_Symbol, _Period, from, last, r);
    if(n <= 0) return false;
+   bool busy = canTrade && Busy(r[0].time);
    for(int i = 0; i < n; i++)
      {
       double e = 0, s = 0;
-      int sig = ProcessBar(r[i], e, s);
+      int sig = ProcessBar(r[i], busy, e, s);
       if(sig != 0 && canTrade && i == n - 1) PlaceSetup(sig, e, s);
      }
    DrawSnr();
@@ -253,16 +285,26 @@ bool Update(bool canTrade)
 int OnInit()
   {
    if(InpMonths < 1 || InpMonths > 12 || InpMin < 1 || InpStep <= 0 || InpGap <= 0 || InpTol < 0 || InpNth < 1 || InpRR <= 0) return INIT_PARAMETERS_INCORRECT;
-   if(AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+   bool k = InpPreset == PRESET_KANDIDAT;
+   uMonths = k ? 6 : InpMonths;
+   uMin    = k ? 80 : InpMin;
+   uStep   = k ? 1.0 : InpStep;
+   uTol    = k ? 1.5 : InpTol;
+   uGap    = k ? 40.0 : InpGap;
+   uRef    = k ? 4400.0 : InpRef;
+   uNth    = k ? 1 : InpNth;
+   uRR     = k ? 5.0 : InpRR;
+   uOne    = k || InpOne;
+   if(!uOne && AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
      {
-      Print("EA ini butuh akun hedging, karena tiap trade punya SL dan TP sendiri.");
+      Print("Rule ini butuh akun hedging, karena bisa ada beberapa trade dengan SL dan TP sendiri. Atau nyalakan Satu trade saja.");
       return INIT_FAILED;
      }
    ArrayResize(bars, 0);
    ArrayResize(cnt, 0);
    ArrayResize(snr, 0);
    nBars = 0; first = 0; nSnr = 0; base = 0; full = false; waitBuy = false; waitSell = false;
-   span = (long)InpMonths * 2628000;
+   span = (long)uMonths * 2628000;
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetTypeFillingBySymbol(_Symbol);
    return INIT_SUCCEEDED;
